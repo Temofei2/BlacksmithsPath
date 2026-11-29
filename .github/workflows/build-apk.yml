@@ -1,12 +1,11 @@
 
+
 name: Build Android APK
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'BlacksmithsPath_Starter.zip'
-      - '.github/workflows/build-apk.yml'
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -30,30 +29,146 @@ jobs:
       - name: Unzip project
         run: unzip -o BlacksmithsPath.zip -d .
 
-      - name: Fix Java compatibility
+      - name: Import game images
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import shutil
+          import re
+
+          source = Path("Images")
+          target = Path(
+              "BlacksmithsPath/app/src/main/res/drawable-nodpi"
+          )
+
+          if not source.is_dir():
+              raise SystemExit("ERROR: Images folder not found")
+
+          target.mkdir(parents=True, exist_ok=True)
+
+          images = sorted(source.rglob("*.png"))
+          used_names = set()
+
+          if not images:
+              raise SystemExit("ERROR: No PNG images found")
+
+          for image in images:
+              name = image.name
+
+              if not re.fullmatch(r"[a-z][a-z0-9_]*\.png", name):
+                  raise SystemExit(
+                      f"ERROR: Invalid image name: {image}"
+                  )
+
+              if name in used_names:
+                  raise SystemExit(
+                      f"ERROR: Duplicate image name: {name}"
+                  )
+
+              used_names.add(name)
+              shutil.copy2(image, target / name)
+              print(f"Imported: {image}")
+
+          print(f"Total imported images: {len(images)}")
+          PY
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode \
+            > "$RUNNER_TEMP/blacksmithspath.jks"
+
+      - name: Configure Android build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import re
+
           p = Path("BlacksmithsPath/app/build.gradle.kts")
           s = p.read_text()
-          block = """android {
+
+          version = 1000 + int(os.environ["GITHUB_RUN_NUMBER"])
+
+          s = re.sub(
+              r'(?m)^(\s*)versionCode\s*=.*$',
+              lambda m: m.group(1) + f"versionCode = {version}",
+              s
+          )
+
+          s = re.sub(
+              r'(?m)^(\s*)versionName\s*=.*$',
+              lambda m: m.group(1) + f'versionName = "0.1.{version}"',
+              s
+          )
+
+          if "sourceCompatibility = JavaVersion.VERSION_17" not in s:
+              s = s.replace(
+                  "android {",
+                  """android {
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }
+          """,
+                  1
+              )
+
+          signing = """
+              signingConfigs {
+                  create("permanent") {
+                      storeFile = file(
+                          System.getenv("KEYSTORE_PATH")
+                      )
+                      storePassword = System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias = System.getenv("KEY_ALIAS")
+                      keyPassword = System.getenv("KEY_PASSWORD")
+                  }
+              }
+
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("permanent")
+                  }
+              }
           """
-          if "sourceCompatibility = JavaVersion.VERSION_17" not in s:
-              s = s.replace("android {", block, 1)
+
+          s = s.replace("android {", "android {\n" + signing, 1)
+
           p.write_text(s)
+
+          print(f"Version code: {version}")
+          print(f"Version name: 0.1.{version}")
           PY
 
-      - name: Build APK
+      - name: Build signed APK
         working-directory: BlacksmithsPath
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/blacksmithspath.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle --no-daemon :app:assembleDebug
+
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" \
+            -name apksigner -type f | sort -V | tail -n 1)
+
+          "$APKSIGNER" verify --print-certs \
+            BlacksmithsPath/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/blacksmithspath.jks"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: BlacksmithsPath-debug
           path: BlacksmithsPath/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
           
